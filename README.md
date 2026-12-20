@@ -471,6 +471,8 @@ MACRONAME regexp
 
 Macros can reference other macros using `%{MACRONAME}` syntax. Named capture groups use `%{MACRONAME:fieldname}`.
 
+PCRE2 directives that must appear at the start of the regex (such as `(*UCP)` or `(*LIMIT_MATCH=100)`) belong in the top-level definition. A direct, unnamed alias such as `ALIAS %{BASE}` preserves directives at the start of `BASE` when `ALIAS` is selected as the top-level pattern. In a composite definition, references are grouped, so `COMPOSITE %{BASE}!` cannot embed a start-only directive from `BASE`. Instead, define `BASE \w+` and put the directive on the composite: `COMPOSITE (*UCP)%{BASE}!`.
+
 A type may follow the field name - `%{MACRONAME:fieldname:Type}`, where `Type` is one of `int`, `Int32`, `Int64`, `long`, `String`, `DateTime` or `LogLevel` - as may value mappings such as `%{NUMBER:response:'20'->LogLevel.Info,'50'->LogLevel.Fatal}`. Both forms are used by the bundled `custom.patterns` and `webservers.patterns`. The type is currently parsed and then discarded: every captured value is reported as a string.
 
 You can also create your own pattern files and specify them with the `-p` option.
