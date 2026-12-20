@@ -136,7 +136,9 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run unit tests");
+    const test_step = b.step("test", "Run unit and integration tests");
+
+    @import("src/cli_test.zig").addTests(b, exe, test_step);
 
     // Fuzzing
     const fuzzing = b.addTest(.{
