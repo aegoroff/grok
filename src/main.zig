@@ -18,12 +18,13 @@ pub fn main(init: std.process.Init) !void {
     utf8_console.setupConsole();
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
-    var stdout = &stdout_writer.interface;
+    const stdout = &stdout_writer.interface;
+    var stderr_writer = std.Io.File.stderr().writer(init.io, &.{});
 
     const gpa = init.arena.allocator();
 
     const args = try init.minimal.args.toSlice(gpa);
-    run(gpa, stdout, init.io, args[1..]) catch { // skip exe itself
+    run(gpa, stdout, &stderr_writer.interface, init.io, args[1..]) catch { // skip exe itself
         stdout.flush() catch {}; // the exit code already reports the failure
         std.process.exit(1);
     };
@@ -34,17 +35,18 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-pub fn run(gpa: std.mem.Allocator, writer: *std.Io.Writer, io: std.Io, argv: []const [:0]const u8) !void {
+/// Runs one command with separate writers for results and diagnostics.
+pub fn run(gpa: std.mem.Allocator, writer: *std.Io.Writer, diagnostics: *std.Io.Writer, io: std.Io, argv: []const [:0]const u8) !void {
     var config = try configuration.Config.init(gpa, io, argv);
     defer config.deinit();
 
     const sel = config.selected() orelse return;
-    try config.loadPatterns(writer, sel.matches);
+    try config.loadPatterns(diagnostics, sel.matches);
     switch (sel.cmd) {
-        .string => try stringAction(gpa, writer, io, sel.matches),
-        .file => try fileAction(gpa, writer, io, sel.matches),
-        .stdin => try stdinAction(gpa, writer, io, sel.matches),
-        .macro => try macroAction(gpa, writer, io, sel.matches),
+        .string => stringAction(gpa, writer, sel.matches) catch |err| return reportFailure(diagnostics, "string match", err),
+        .file => fileAction(gpa, writer, io, sel.matches) catch |err| return reportFailure(diagnostics, "file match", err),
+        .stdin => stdinAction(gpa, writer, io, sel.matches) catch |err| return reportFailure(diagnostics, "stdin match", err),
+        .macro => try macroAction(gpa, writer, diagnostics, sel.matches),
     }
 }
 
@@ -53,28 +55,28 @@ fn reportFailure(writer: *std.Io.Writer, comptime context: []const u8, err: anye
     return err;
 }
 
-fn stringAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, _: std.Io, cmd: yazap.ArgMatches) !void {
-    const macro = configuration.getMacro(cmd) catch |e| return reportFailure(writer, "string match", e);
+fn stringAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, cmd: yazap.ArgMatches) !void {
+    const macro = try configuration.getMacro(cmd);
     const str = configuration.getStringArgValue(cmd) orelse return;
-    matchString(gpa, writer, macro, str, configuration.outputFlags(cmd, false)) catch |e| return reportFailure(writer, "string match", e);
+    try matchString(gpa, writer, macro, str, configuration.outputFlags(cmd, false));
 }
 
 fn fileAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, io: std.Io, cmd: yazap.ArgMatches) !void {
-    const macro = configuration.getMacro(cmd) catch |e| return reportFailure(writer, "file match", e);
+    const macro = try configuration.getMacro(cmd);
     const path = configuration.getPathArgValue(cmd) orelse return;
-    matchFile(gpa, writer, io, macro, path, configuration.outputFlags(cmd, true)) catch |e| return reportFailure(writer, "file match", e);
+    try matchFile(gpa, writer, io, macro, path, configuration.outputFlags(cmd, true));
 }
 
 fn stdinAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, io: std.Io, cmd: yazap.ArgMatches) !void {
-    const macro = configuration.getMacro(cmd) catch |e| return reportFailure(writer, "stdin match", e);
-    matchStdin(gpa, writer, io, macro, configuration.outputFlags(cmd, true)) catch |e| return reportFailure(writer, "stdin match", e);
+    const macro = try configuration.getMacro(cmd);
+    try matchStdin(gpa, writer, io, macro, configuration.outputFlags(cmd, true));
 }
 
-fn macroAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, _: std.Io, cmd: yazap.ArgMatches) !void {
+fn macroAction(gpa: std.mem.Allocator, writer: *std.Io.Writer, diagnostics: *std.Io.Writer, cmd: yazap.ArgMatches) !void {
     if (configuration.getMacroArgValue(cmd)) |macro| {
-        showMacroRegex(gpa, writer, macro) catch |e| return reportFailure(writer, "show macro", e);
+        showMacroRegex(gpa, writer, macro) catch |e| return reportFailure(diagnostics, "show macro", e);
     } else {
-        listAllMacros(gpa, writer) catch |e| return reportFailure(writer, "list macros", e);
+        listAllMacros(gpa, writer) catch |e| return reportFailure(diagnostics, "list macros", e);
     }
 }
 

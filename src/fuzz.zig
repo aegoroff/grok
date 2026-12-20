@@ -25,10 +25,12 @@
 /// Invariants (oracle):
 ///   - panic / abort are not allowed
 ///   - memory leak is not allowed (detected by the arena/GPA)
-///   - errors like UnknownMacro, InvalidRegex, WriteError — expected, not a bug
+///   - report unexpected CLI errors, compare equivalent file encodings, and
+///     check the schema and record count of successful JSONL output
 const std = @import("std");
 const builtin = @import("builtin");
 const app = @import("main.zig");
+const encoding = @import("encoding.zig");
 const frontend = @import("frontend.zig");
 const pattern_macros = @import("fuzz_macros");
 const fuzz_corpus = @import("fuzz_corpus");
@@ -258,39 +260,29 @@ fn fuzzOne(ctx: *FuzzCtx, smith: *std.testing.Smith) anyerror!void {
     defer subject_list.deinit(gpa);
     while (!smith.eos()) {
         const len = smith.valueRangeAtMost(u8, 1, 255);
+        if (subject_list.items.len + len > 64 * 1024) return error.SkipZigTest;
         const slice = try subject_list.addManyAsSlice(gpa, len);
         smith.bytes(slice);
     }
-    if (subject_list.items.len > 64 * 1024) return error.SkipZigTest;
-    const subject = subject_list.items;
+    try checkFileCase(gpa, ctx.tmp_dir, macro, cli_flags, file_encoding, subject_list.items);
+}
 
-    // std.debug.print("fuzz: macro={s} flags=0x{x:0>2} subject_len={d} subject_hex={x}\n", .{
-    //     macro, flags_byte, subject.len, subject,
-    // });
-
-    // ── 4. Write encoded subject into a temp file (one reused file per thread)
-    const payload = try fuzz_encoding.encodeSubjectForFile(gpa, subject, file_encoding);
-    defer gpa.free(payload);
-    if (payload.len > 256 * 1024) return error.SkipZigTest;
-
+fn checkFileCase(
+    gpa: std.mem.Allocator,
+    tmp_dir: *std.testing.TmpDir,
+    macro: []const u8,
+    cli_flags: fuzz_encoding.CliFlags,
+    file_encoding: fuzz_encoding.FileEncoding,
+    subject: []const u8,
+) !void {
     const basename = threadInputBasename();
-    {
-        var file = try ctx.tmp_dir.dir.createFile(std.testing.io, basename, .{});
-        defer file.close(std.testing.io);
-        var write_buf: [4096]u8 = undefined;
-        var file_writer = file.writer(std.testing.io, &write_buf);
-        try file_writer.interface.writeAll(payload);
-        try file_writer.interface.flush();
-    }
-
     const file_path = try gpa.printSentinel(
         ".zig-cache/tmp/{s}/{s}",
-        .{ ctx.tmp_dir.sub_path[0..], basename },
+        .{ tmp_dir.sub_path[0..], basename },
         0,
     );
     defer gpa.free(file_path);
 
-    // ── 5. Build argv exactly like the real CLI / integration tests ────────
     const macro_z = try gpa.dupeSentinel(u8, macro, 0);
     defer gpa.free(macro_z);
 
@@ -304,15 +296,188 @@ fn fuzzOne(ctx: *FuzzCtx, smith: *std.testing.Smith) anyerror!void {
     if (cli_flags.line_number) try argv_list.append(gpa, "-n");
     try argv_list.append(gpa, file_path);
 
-    // ── 6. Writer ──────────────────────────────────────────────────────────
-    var sink = std.Io.Writer.Allocating.init(gpa);
-    defer sink.deinit();
+    const valid_utf8 = std.unicode.utf8ValidateSlice(subject);
+    const encodings = [_]fuzz_encoding.FileEncoding{ file_encoding, .utf8_bom, .utf16le, .utf16be, .utf32le, .utf32be, .raw };
+    const Result = union(enum) { output: []const u8, rejected: anyerror };
+    var reference: ?Result = null;
+    defer if (reference) |ref| {
+        if (ref == .output) gpa.free(ref.output);
+    };
 
-    // ── 7. Run through the same entry point as main() / integration tests ────
-    app.run(gpa, &sink.writer, std.testing.io, argv_list.items) catch {};
+    for (encodings, 0..) |enc, i| {
+        // A raw leading BOM gets consumed, and UTF-16LE starting with NUL
+        // looks like a UTF-32LE BOM. Exercise them if selected, but don't compare them.
+        const ambiguous = switch (enc) {
+            .raw => std.mem.startsWith(u8, subject, "\u{feff}"),
+            .utf16le => subject.len > 0 and subject[0] == 0,
+            else => false,
+        };
+        if (i != 0 and (!valid_utf8 or enc == file_encoding or ambiguous)) continue;
+        errdefer std.debug.print("fuzz file: macro={s} encoding={t}\n", .{ macro, enc });
+
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const run_allocator = arena.allocator();
+        const payload = try fuzz_encoding.encodeSubjectForFile(run_allocator, subject, enc);
+        try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = basename, .data = payload });
+
+        // For malformed raw files with a wide BOM (or ambiguous UTF-16LE),
+        // the Smith subject's LF bytes don't describe the decoded line count.
+        const detected = encoding.detectBomMemory(payload);
+        const maybe_malformed_wide = (enc == .utf16le and ambiguous) or (enc == .raw and switch (detected.encoding) {
+            .utf16le, .utf16be, .utf32le, .utf32be => true,
+            else => false,
+        });
+        var sink = std.Io.Writer.Allocating.init(run_allocator);
+        defer sink.deinit();
+        var diagnostics = std.Io.Writer.Discarding.init(&.{});
+        const result: Result = if (app.run(run_allocator, &sink.writer, &diagnostics.writer, std.testing.io, argv_list.items)) blk: {
+            if (cli_flags.json and !cli_flags.count) {
+                const expected_lines = if (maybe_malformed_wide)
+                    countWideLines(payload[detected.offset..], detected.encoding)
+                else
+                    countLines(if (enc == .raw) subject[detected.offset..] else subject);
+                try validateJsonl(std.testing.allocator, sink.written(), expected_lines);
+            }
+            break :blk .{ .output = sink.written() };
+        } else |err| blk: {
+            const maybe_invalid_utf8 = !valid_utf8 and !maybe_malformed_wide and (enc == .raw or enc == .utf8_bom);
+            if (!isExpectedRunError(err, maybe_invalid_utf8, maybe_malformed_wide)) return err;
+            break :blk .{ .rejected = err };
+        };
+
+        if (!valid_utf8 or ambiguous) continue;
+        if (reference) |ref| {
+            if (ref == .output and result == .output) {
+                try std.testing.expectEqualStrings(ref.output, result.output);
+            } else if (ref == .rejected and result == .rejected) {
+                try std.testing.expectEqual(ref.rejected, result.rejected);
+            } else {
+                return error.EncodingResultMismatch;
+            }
+        } else {
+            reference = switch (result) {
+                .rejected => result,
+                .output => |output| .{ .output = try gpa.dupe(u8, output) },
+            };
+        }
+    }
 }
 
-test "known macros exist in ./patterns/" {
+fn isExpectedRunError(err: anyerror, maybe_invalid_utf8: bool, maybe_malformed_wide: bool) bool {
+    return switch (err) {
+        error.InvalidUtf8 => maybe_invalid_utf8,
+        error.InvalidUtf16LineLength,
+        error.InvalidUtf32LineLength,
+        error.DanglingSurrogateHalf,
+        error.ExpectedSecondSurrogateHalf,
+        error.UnexpectedSecondSurrogateHalf,
+        error.InvalidUtf32,
+        => maybe_malformed_wide,
+        else => false,
+    };
+}
+
+fn countLines(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    return std.mem.countScalar(u8, text, '\n') + @intFromBool(text[text.len - 1] != '\n');
+}
+
+fn countWideLines(bytes: []const u8, enc: encoding.Encoding) usize {
+    const lf: []const u8 = switch (enc) {
+        .utf16le => "\n\x00",
+        .utf16be => "\x00\n",
+        .utf32le => "\n\x00\x00\x00",
+        .utf32be => "\x00\x00\x00\n",
+        else => unreachable,
+    };
+    var count: usize = 0;
+    var line_start: usize = 0;
+    var pos: usize = 0;
+    while (pos + lf.len <= bytes.len) : (pos += lf.len) {
+        if (std.mem.eql(u8, bytes[pos..][0..lf.len], lf)) {
+            count += 1;
+            line_start = pos + lf.len;
+        }
+    }
+    return count + @intFromBool(line_start != bytes.len);
+}
+
+fn validateJsonl(gpa: std.mem.Allocator, output: []const u8, expected_lines: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var remaining = output;
+    var line_no: usize = 0;
+    while (remaining.len != 0) {
+        const end = std.mem.findScalar(u8, remaining, '\n') orelse return error.InvalidJsonl;
+        const record = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), remaining[0..end], .{});
+        defer _ = arena.reset(.retain_capacity);
+        remaining = remaining[end + 1 ..];
+        line_no += 1;
+        if (record != .object) return error.InvalidJsonl;
+        const object = record.object;
+        const line = object.get("line") orelse return error.InvalidJsonl;
+        const matched = object.get("matched") orelse return error.InvalidJsonl;
+        const pattern = object.get("pattern") orelse return error.InvalidJsonl;
+        const text = object.get("text") orelse return error.InvalidJsonl;
+        const properties = object.get("properties") orelse return error.InvalidJsonl;
+        if (line != .integer or line.integer != line_no or matched != .bool or
+            pattern != .string or text != .string or properties != .object) return error.InvalidJsonl;
+        for (properties.object.values()) |value| {
+            if (value != .string) return error.InvalidJsonl;
+        }
+    }
+    if (expected_lines != line_no) return error.JsonlRecordCountMismatch;
+}
+
+test "fuzz oracle compares Unicode file encodings" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const gpa = std.testing.allocator;
+    const subject = "é漢😊\u{010a}\n\n2024\r\nlast";
+    try checkFileCase(gpa, &tmp_dir, "GREEDYDATA", .{ .json = true }, .utf16be, subject);
+    try checkFileCase(gpa, &tmp_dir, "YEAR", .{ .json = true, .count = true }, .utf32le, subject);
+    try checkFileCase(gpa, &tmp_dir, "YEAR", .{ .json = true, .invert = true }, .raw, "\n\n");
+    try checkFileCase(gpa, &tmp_dir, "YEAR", .{ .json = true }, .utf8_bom, "");
+    try checkFileCase(gpa, &tmp_dir, "YEAR", .{ .json = true }, .raw, "\u{feff}2024");
+    try checkFileCase(gpa, &tmp_dir, "YEAR", .{ .json = true }, .utf16le, "\x00\n\x002\x00");
+}
+
+test "fuzz oracle requires well-formed JSONL records" {
+    const gpa = std.testing.allocator;
+    const record = "{\"line\":1,\"matched\":true,\"pattern\":\"YEAR\",\"text\":\"2024\",\"properties\":{\"year\":\"2024\"}}";
+    try validateJsonl(gpa, record ++ "\n", 1);
+    try std.testing.expectError(error.SyntaxError, validateJsonl(gpa, "!\n", 1));
+    try std.testing.expectError(error.InvalidJsonl, validateJsonl(gpa, record, 1));
+    try std.testing.expectError(error.InvalidJsonl, validateJsonl(
+        gpa,
+        "{\"line\":1,\"matched\":0,\"pattern\":\"YEAR\",\"text\":\"2024\",\"properties\":{}}\n",
+        1,
+    ));
+    try std.testing.expectError(error.InvalidJsonl, validateJsonl(
+        gpa,
+        "{\"line\":1,\"matched\":true,\"pattern\":\"YEAR\",\"text\":\"2024\",\"properties\":{\"year\":2024}}\n",
+        1,
+    ));
+    try std.testing.expectError(error.JsonlRecordCountMismatch, validateJsonl(gpa, record ++ "\n", 2));
+}
+
+test "fuzz oracle only allows expected CLI errors" {
+    try std.testing.expect(isExpectedRunError(error.InvalidUtf8, true, false));
+    try std.testing.expect(!isExpectedRunError(error.InvalidUtf8, false, false));
+    try std.testing.expect(isExpectedRunError(error.InvalidUtf32LineLength, false, true));
+    try std.testing.expect(!isExpectedRunError(error.InvalidUtf32LineLength, false, false));
+    try std.testing.expect(!isExpectedRunError(error.RegexMatchFailed, true, true));
+    try std.testing.expect(!isExpectedRunError(error.UnknownMacro, true, true));
+    try std.testing.expect(!isExpectedRunError(error.CircularMacro, true, true));
+    try std.testing.expect(!isExpectedRunError(error.InvalidRegex, true, true));
+    try std.testing.expect(!isExpectedRunError(error.OutOfMemory, true, true));
+    try std.testing.expect(!isExpectedRunError(error.WriteError, true, true));
+}
+
+test "known macros exist and compile in ./patterns/" {
+    const regex = @import("regex.zig");
+    const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var paths_buf = [_][]const u8{"./patterns/"};
@@ -320,8 +485,10 @@ test "known macros exist in ./patterns/" {
     try frontend.compileLib(arena.allocator(), std.testing.io, paths);
     defer frontend.deinitLib();
 
-    inline for (KNOWN_MACROS) |name| {
-        _ = try frontend.getPattern(name);
+    for (KNOWN_MACROS) |name| {
+        errdefer std.debug.print("Built-in macro failed to compile: {s}\n", .{name});
+        var prepared = try regex.prepare(gpa, try regex.createPattern(gpa, name), false);
+        prepared.deinit();
     }
 
     var loaded: usize = 0;

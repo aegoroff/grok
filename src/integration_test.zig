@@ -90,7 +90,7 @@ const CASES = [_]Case{
     .{
         .name = "macro view complex pattern",
         .argv = &.{ "macro", "NUMBER", "-p", PATTERNS },
-        .expected = .{ .success = "(?:(?<![0-9.+-])(?>[+-]?(?:(?:[0-9]+(?:\\.[0-9]+)?)|(?:\\.[0-9]+))))\n" },
+        .expected = .{ .success = "(?:(?:(?<![0-9.+-])(?>[+-]?(?:(?:[0-9]+(?:\\.[0-9]+)?)|(?:\\.[0-9]+)))))\n" },
     },
     .{
         .name = "macro view bad (not exist) pattern",
@@ -228,9 +228,12 @@ const CASES = [_]Case{
         .expected = .{ .success = "" },
     },
     .{
-        .name = "match invalid file UTF-32BE",
+        .name = "reject truncated UTF-32BE file",
         .argv = &.{ "file", "-p", PATTERNS, "-m", "NLOG", "./test_assets/invalidUTF32BE.log" },
-        .expected = .{ .success = "" },
+        .expected = .{ .failure = .{
+            .err = error.InvalidUtf32LineLength,
+            .output = "Failed file match: error.InvalidUtf32LineLength\n",
+        } },
     },
     .{
         .name = "list all macros",
@@ -293,28 +296,25 @@ const CASES = [_]Case{
         .expected = .{ .success = NLOG_LINE_NUMBERS },
     },
     .{
-        .name = "match file UTF-16LE crash",
+        .name = "reject truncated UTF-16LE file",
         .argv = &.{ "file", "-p", PATTERNS, "-m", "NLOG", "./test_assets/crash.log" },
-        .expected = .{ .success = "" },
+        .expected = .{ .failure = .{
+            .err = error.InvalidUtf16LineLength,
+            .output = "Failed file match: error.InvalidUtf16LineLength\n",
+        } },
     },
     .{
-        .name = "match file UTF-16BE crash1",
+        .name = "reject truncated UTF-16BE file",
         .argv = &.{ "file", "-p", PATTERNS, "-m", "NLOG", "./test_assets/crash1.log" },
-        .expected = .{
-            .failure = .{
-                .output = "Failed file match: error.UnexpectedSecondSurrogateHalf\n",
-            },
-        },
+        .expected = .{ .failure = .{
+            .err = error.InvalidUtf16LineLength,
+            .output = "Failed file match: error.InvalidUtf16LineLength\n",
+        } },
     },
     .{
-        .name = "match file UTF-16BE crash2",
-        .argv = &.{ "file", "-p", PATTERNS, "-m", "NLOG", "./test_assets/crash2.log" },
-        .expected = .{
-            .failure = .{
-                .err = error.InvalidUtf16LineLength,
-                .output = "Failed file match: error.InvalidUtf16LineLength\n",
-            },
-        },
+        .name = "match UTF-16BE final line with embedded LF bytes",
+        .argv = &.{ "file", "-p", PATTERNS, "-m", "NLOG", "-j", "./test_assets/crash2.log" },
+        .expected = .{ .success = "{\"line\":1,\"matched\":false,\"pattern\":\"NLOG\",\"text\":\"ﻺ밋쥮儊缊跺剔\",\"properties\":{}}\n" },
     },
     .{
         .name = "match string info with NLOG captures",
@@ -378,7 +378,8 @@ fn runCase(tc: Case) !void {
     defer arena.deinit();
 
     var writer = std.Io.Writer.Allocating.init(arena.allocator());
-    const run_result = main.run(arena.allocator(), &writer.writer, std.testing.io, tc.argv);
+    var diagnostics = std.Io.Writer.Allocating.init(arena.allocator());
+    const run_result = main.run(arena.allocator(), &writer.writer, &diagnostics.writer, std.testing.io, tc.argv);
 
     switch (tc.expected) {
         .success => |expected| {
@@ -390,12 +391,14 @@ fn runCase(tc: Case) !void {
                 try std.testing.expectError(expected_err, run_result);
             } else {
                 run_result catch {
-                    try std.testing.expectEqualStrings(failure.output, writer.written());
+                    try std.testing.expectEqualStrings(failure.output, diagnostics.written());
+                    try std.testing.expectEqualStrings("", writer.written());
                     return;
                 };
                 return error.TestExpectedError;
             }
-            try std.testing.expectEqualStrings(failure.output, writer.written());
+            try std.testing.expectEqualStrings(failure.output, diagnostics.written());
+            try std.testing.expectEqualStrings("", writer.written());
         },
         .contains => |subs| {
             try run_result;

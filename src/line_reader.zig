@@ -1,48 +1,6 @@
 const std = @import("std");
 const encoding = @import("encoding.zig");
 
-/// How wide-encoded lines are trimmed and advanced after streamDelimiter finds `\n`.
-const WideLineOpts = struct {
-    unit_size: usize,
-    /// Trailing zero bytes before `\n` in big-endian encodings.
-    be_trim: usize,
-    /// After `\n`, skip the rest of the code unit (LE) instead of one byte.
-    le_toss: bool,
-};
-
-fn wideLineOpts(enc: encoding.Encoding) ?WideLineOpts {
-    return switch (enc) {
-        .utf16le => .{ .unit_size = 2, .be_trim = 0, .le_toss = true },
-        .utf16be => .{ .unit_size = 2, .be_trim = 1, .le_toss = false },
-        .utf32le => .{ .unit_size = 4, .be_trim = 0, .le_toss = true },
-        .utf32be => .{ .unit_size = 4, .be_trim = 3, .le_toss = false },
-        else => null,
-    };
-}
-
-fn trimWideLine(line: []const u8, opts: WideLineOpts) []const u8 {
-    if (opts.be_trim != 0 and line.len >= opts.unit_size) {
-        return line[0 .. line.len - opts.be_trim];
-    }
-    return line;
-}
-
-fn tossAfterDelimiter(reader: *std.Io.Reader, opts: WideLineOpts) void {
-    const skip = if (opts.le_toss)
-        @min(reader.end - reader.seek, opts.unit_size)
-    else
-        1;
-    reader.toss(skip);
-}
-
-fn decodeWideLine(gpa: std.mem.Allocator, line: []const u8, enc: encoding.Encoding) ![]const u8 {
-    return switch (enc) {
-        .utf16le, .utf16be => encoding.convertRawUtf16ToUtf8(gpa, line, enc),
-        .utf32le, .utf32be => encoding.convertRawUtf32ToUtf8(gpa, line, enc),
-        else => unreachable,
-    };
-}
-
 pub const LineReader = struct {
     reader: *std.Io.Reader,
     /// Fixed file encoding, or null for stdin (detect BOM per line).
@@ -58,54 +16,74 @@ pub const LineReader = struct {
     }
 
     /// Reads the next line, decoding to UTF-8. Returns null at EOF.
+    /// The caller owns the returned slice.
     pub fn readLine(self: *LineReader, gpa: std.mem.Allocator) !?[]const u8 {
-        var aw = std.Io.Writer.Allocating.init(gpa);
-
-        var not_eof = true;
-        _ = self.reader.streamDelimiter(&aw.writer, '\n') catch |err| switch (err) {
-            error.EndOfStream => {
-                if (aw.written().len == 0) return null;
-                not_eof = false;
-            },
-            else => return err,
-        };
-
-        var line = aw.written();
-
-        if (self.file_encoding) |e| {
-            self.current_encoding = e;
-        } else {
-            // stdin: detect encoding on each line because stdin can be
-            // concatenated from several files using cat
-            const detected = encoding.detectBomMemory(line);
+        if (self.file_encoding == null) {
+            // stdin can be a concatenation of files in different encodings.
+            const detected = try encoding.detectBomReader(self.reader);
             if (detected.encoding != .unknown) {
                 self.current_encoding = detected.encoding;
-                line = line[detected.offset..line.len];
+                self.reader.toss(detected.offset);
             }
         }
 
-        return try self.decodeLine(gpa, line, self.current_encoding, not_eof);
+        return switch (self.current_encoding) {
+            .utf16le => self.readWideLine(gpa, u16, .little),
+            .utf16be => self.readWideLine(gpa, u16, .big),
+            .utf32le => self.readWideLine(gpa, u32, .little),
+            .utf32be => self.readWideLine(gpa, u32, .big),
+            .utf8, .unknown => self.readByteLine(gpa),
+        };
     }
 
-    fn decodeLine(
+    fn readByteLine(self: *LineReader, gpa: std.mem.Allocator) !?[]const u8 {
+        var aw = std.Io.Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        _ = self.reader.streamDelimiter(&aw.writer, '\n') catch |err| switch (err) {
+            error.EndOfStream => return if (aw.written().len == 0) null else try aw.toOwnedSlice(),
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        self.reader.toss(1);
+        return try aw.toOwnedSlice();
+    }
+
+    fn readWideLine(
         self: *LineReader,
         gpa: std.mem.Allocator,
-        line: []const u8,
-        current_encoding: encoding.Encoding,
-        not_eof: bool,
-    ) ![]const u8 {
-        if (wideLineOpts(current_encoding)) |opts| {
-            const raw = trimWideLine(line, opts);
-            const decoded: []const u8 = if (opts.le_toss or raw.len >= opts.unit_size)
-                try decodeWideLine(gpa, raw, current_encoding)
-            else
-                line;
-            if (not_eof) tossAfterDelimiter(self.reader, opts);
-            return decoded;
+        comptime Unit: type,
+        comptime endian: std.builtin.Endian,
+    ) !?[]const u8 {
+        const size = @sizeOf(Unit);
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(gpa);
+
+        while (true) {
+            const available = self.reader.peekGreedy(size) catch |err| switch (err) {
+                error.EndOfStream => {
+                    if (self.reader.bufferedLen() != 0) {
+                        return if (Unit == u16) error.InvalidUtf16LineLength else error.InvalidUtf32LineLength;
+                    }
+                    if (raw.items.len == 0) return null;
+                    break;
+                },
+                else => return err,
+            };
+            const aligned_len = available.len - available.len % size;
+            var end: usize = 0;
+            while (end < aligned_len) : (end += size) {
+                if (std.mem.readInt(Unit, available[end..][0..size], endian) == '\n') break;
+            }
+            try raw.appendSlice(gpa, available[0..end]);
+            const found = end < aligned_len;
+            self.reader.toss(if (found) end + size else end);
+            if (found) break;
         }
 
-        if (not_eof) self.reader.toss(1);
-        return line;
+        return if (Unit == u16)
+            try encoding.convertRawUtf16ToUtf8(gpa, raw.items, self.current_encoding)
+        else
+            try encoding.convertRawUtf32ToUtf8(gpa, raw.items, self.current_encoding);
     }
 };
 
@@ -122,22 +100,75 @@ pub fn probeFileEncoding(reader: *std.Io.Reader, file_size: u64) !encoding.Detec
     return result;
 }
 
-test "trimWideLine utf16be drops trailing zero before newline" {
-    const line = &[_]u8{ 0x00, 0x48, 0x00, 0x69, 0x00 };
-    const trimmed = trimWideLine(line, wideLineOpts(.utf16be).?);
-    try std.testing.expectEqual(@as(usize, 4), trimmed.len);
-    try std.testing.expectEqual(@as(u8, 0x69), trimmed[3]);
+const testing = std.testing;
+
+fn expectLines(liner: *LineReader, expected: []const []const u8) !void {
+    for (expected) |want| {
+        const line = try liner.readLine(testing.allocator) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(line);
+        try testing.expectEqualStrings(want, line);
+    }
+    try testing.expectEqual(null, try liner.readLine(testing.allocator));
 }
 
-test "trimWideLine utf32be drops three trailing zeros before newline" {
-    const line = &[_]u8{ 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00 };
-    const trimmed = trimWideLine(line, wideLineOpts(.utf32be).?);
-    try std.testing.expectEqual(@as(usize, 4), trimmed.len);
-    try std.testing.expectEqual(@as(u8, 0x68), trimmed[3]);
+const wide_cases = [_]struct { enc: encoding.Encoding, bom: []const u8, data: []const u8 }{
+    .{ .enc = .utf16le, .bom = "\xff\xfe", .data = "A\x00\x3d\xd8\x0a\xdeB\x00\n\x00\n\x002\x000\x002\x006\x00" },
+    .{ .enc = .utf16be, .bom = "\xfe\xff", .data = "\x00A\xd8\x3d\xde\x0a\x00B\x00\n\x00\n\x002\x000\x002\x006" },
+    .{ .enc = .utf32le, .bom = "\xff\xfe\x00\x00", .data = "A\x00\x00\x00\x0a\xf6\x01\x00B\x00\x00\x00\n\x00\x00\x00\n\x00\x00\x002\x00\x00\x000\x00\x00\x002\x00\x00\x006\x00\x00\x00" },
+    .{ .enc = .utf32be, .bom = "\x00\x00\xfe\xff", .data = "\x00\x00\x00A\x00\x01\xf6\x0a\x00\x00\x00B\x00\x00\x00\n\x00\x00\x00\n\x00\x00\x002\x00\x00\x000\x00\x00\x002\x00\x00\x006" },
+};
+
+test "wide lines preserve embedded LF bytes, empty lines and a final line without LF" {
+    for (wide_cases) |case| {
+        var reader = std.Io.Reader.fixed(case.data);
+        var liner = LineReader.init(&reader, case.enc);
+        try expectLines(&liner, &.{ "A😊B", "", "2026" });
+    }
 }
 
-test "trimWideLine leaves le encodings unchanged" {
-    const line = &[_]u8{ 0x48, 0x00, 0x65, 0x00 };
-    const trimmed = trimWideLine(line, wideLineOpts(.utf16le).?);
-    try std.testing.expectEqualSlices(u8, line, trimmed);
+const BytewiseReader = struct {
+    remaining: []const u8,
+    reader: std.Io.Reader,
+
+    fn init(data: []const u8, buffer: []u8) BytewiseReader {
+        return .{ .remaining = data, .reader = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    fn stream(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BytewiseReader = @fieldParentPtr("reader", reader);
+        if (self.remaining.len == 0) return error.EndOfStream;
+        const n = try writer.write(limit.sliceConst(self.remaining[0..1]));
+        self.remaining = self.remaining[n..];
+        return n;
+    }
+};
+
+test "stdin detects split BOMs and consumes complete split delimiters" {
+    for (wide_cases) |case| {
+        const data = try std.mem.concat(testing.allocator, u8, &.{ "x\n", case.bom, case.data });
+        defer testing.allocator.free(data);
+        var buf: [5]u8 = undefined;
+        var input = BytewiseReader.init(data, &buf);
+        var liner = LineReader.init(&input.reader, null);
+        try expectLines(&liner, &.{ "x", "A😊B", "", "2026" });
+    }
+}
+
+test "truncated wide unit at EOF is not treated as a delimiter" {
+    for (wide_cases) |case| {
+        const malformed = case.data[0 .. case.data.len - 1];
+        var reader = std.Io.Reader.fixed(malformed);
+        var liner = LineReader.init(&reader, case.enc);
+        for (0..2) |_| testing.allocator.free((try liner.readLine(testing.allocator)).?);
+        const err = switch (case.enc) {
+            .utf16le, .utf16be => error.InvalidUtf16LineLength,
+            else => error.InvalidUtf32LineLength,
+        };
+        try testing.expectError(err, liner.readLine(testing.allocator));
+    }
 }

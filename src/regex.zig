@@ -33,6 +33,8 @@ pub const Prepared = struct {
     allocator: std.mem.Allocator,
     boxed_context: *AllocatorContext, // heap-owned
     general_context: *re.pcre2_general_context_8,
+    match_context: *re.pcre2_match_context_8,
+    match_data: *re.pcre2_match_data_8,
     /// Backing stack for the JIT-compiled code, null when running interpreted
     jit_stack: ?*re.pcre2_jit_stack_8,
     /// Capture group number per entry of `properties`, resolved once at prepare time
@@ -44,28 +46,26 @@ pub const Prepared = struct {
     ///
     /// `want_properties` skips capture extraction entirely when the caller will
     /// not read it, which is the case for every output mode but `-i` and `-j`.
-    pub fn match(self: *Prepared, gpa: std.mem.Allocator, subject: []const u8, want_properties: bool) !MatchResult {
-        var context: AllocatorContext = .{ .gpa = gpa };
-        const general_ctx = createGeneralContext(&context) orelse return error.OutOfMemory;
-        defer freeGeneralContext(general_ctx);
-
-        const match_data = re.pcre2_match_data_create_from_pattern_8(self.re, general_ctx) orelse return error.OutOfMemory;
-        defer re.pcre2_match_data_free_8(match_data);
-        const match_ctx = re.pcre2_match_context_create_8(general_ctx) orelse return error.OutOfMemory;
-        defer re.pcre2_match_context_free_8(match_ctx);
-        if (self.jit_stack) |stack| {
-            re.pcre2_jit_stack_assign_8(match_ctx, null, stack);
-        }
+    /// Calls on the same instance must not overlap: PCRE2 and capture scratch are reused.
+    pub fn match(self: *Prepared, subject: []const u8, want_properties: bool) error{ OutOfMemory, InvalidUtf8, RegexMatchFailed }!MatchResult {
+        self.boxed_context.oom = false;
+        const match_data = self.match_data;
+        const match_ctx = self.match_context;
 
         var rc: c_int = re.pcre2_match_8(self.re, subject.ptr, subject.len, 0, re.PCRE2_NOTEMPTY, match_data, match_ctx);
         if (rc == re.PCRE2_ERROR_JIT_STACKLIMIT) {
             // Backtracking outgrew the JIT stack; the interpreter has no such ceiling.
             rc = re.pcre2_match_8(self.re, subject.ptr, subject.len, 0, re.PCRE2_NOTEMPTY | re.PCRE2_NO_JIT, match_data, match_ctx);
         }
-        // A failed allocation inside PCRE2 comes back as a negative code that
-        // is easy to mistake for "did not match".
-        if (context.oom) return error.OutOfMemory;
-        const matched = rc > 0;
+        if (rc <= 0 and rc != re.PCRE2_ERROR_NOMATCH) {
+            var buffer: [256]u8 = undefined;
+            const message = if (rc == 0) "capture vector too small" else errorMessage(rc, &buffer);
+            std.log.warn("PCRE2 match failed ({d}): {s}", .{ rc, message });
+            if (self.boxed_context.oom or rc == re.PCRE2_ERROR_NOMEMORY) return error.OutOfMemory;
+            if (rc <= re.PCRE2_ERROR_UTF8_ERR1 and rc >= re.PCRE2_ERROR_UTF8_ERR21) return error.InvalidUtf8;
+            return error.RegexMatchFailed;
+        }
+        const matched = rc != re.PCRE2_ERROR_NOMATCH;
 
         var properties: ?Properties = null;
         if (want_properties and matched and self.properties.items.len > 0) {
@@ -84,6 +84,8 @@ pub const Prepared = struct {
     }
 
     pub fn deinit(self: *Prepared) void {
+        re.pcre2_match_data_free_8(self.match_data);
+        re.pcre2_match_context_free_8(self.match_context);
         re.pcre2_code_free_8(self.re);
         for (self.properties.items) |prop| {
             self.allocator.free(prop);
@@ -274,23 +276,31 @@ fn uniqueReference(
 /// `macro` The macro string to process
 /// @return A Pattern struct containing the processed regex and properties, or an error
 pub fn createPattern(gpa: std.mem.Allocator, macro: []const u8) !Pattern {
-    const m = try front.getPattern(macro);
-    var stack: std.ArrayList(StackItem) = .empty;
-    defer stack.deinit(gpa);
     var expanding = std.StringHashMap(void).init(gpa);
     defer expanding.deinit();
+    // A top-level alias must leave start-only PCRE2 directives at the start.
+    var name = macro;
+    const items = while (true) {
+        if ((try expanding.getOrPut(name)).found_existing) return error.CircularMacro;
+        const items = (try front.getPattern(name)).items;
+        if (items.len != 1 or items[0].part != .reference or items[0].reference != null) break items;
+        name = std.mem.span(items[0].data);
+    };
+    var stack: std.ArrayList(StackItem) = .empty;
+    defer stack.deinit(gpa);
     var composition: std.ArrayList(u8) = .empty;
     defer composition.deinit(gpa);
     var used_properties = std.StringHashMap(bool).init(gpa);
     defer used_properties.deinit();
     var result = Pattern{ .properties = .empty, .regex = "" };
     errdefer result.deinit(gpa);
-    for (m.items) |value| {
+    for (items) |value| {
         try stack.append(gpa, .{ .info = value });
         while (stack.pop()) |item| {
             switch (item) {
                 .expansion_end => |macro_name| {
                     _ = expanding.remove(macro_name);
+                    try composition.append(gpa, ')');
                 },
                 .info => |current| {
                     const current_slice = std.mem.span(current.data);
@@ -319,10 +329,9 @@ pub fn createPattern(gpa: std.mem.Allocator, macro: []const u8) !Pattern {
                             try composition.appendSlice(gpa, "(?<");
                             try composition.appendSlice(gpa, reference);
                             try composition.appendSlice(gpa, ">");
-
-                            // trailing ) into stack bottom
-                            const trail_paren = front.Info{ .data = ")", .reference = null, .part = .literal };
-                            try stack.append(gpa, .{ .info = trail_paren });
+                        } else {
+                            // A reference is one regex atom, regardless of its contents.
+                            try composition.appendSlice(gpa, "(?:");
                         }
                         try stack.append(gpa, .{ .expansion_end = current_slice });
                         var rev_iter = std.mem.reverseIterator(childs.items);
@@ -381,7 +390,10 @@ pub fn prepare(gpa: std.mem.Allocator, pattern: Pattern, jit: bool) !Prepared {
     const compile_ctx = re.pcre2_compile_context_create_8(general_ctx) orelse return error.OutOfMemory;
     defer re.pcre2_compile_context_free_8(compile_ctx);
 
-    const regex = re.pcre2_compile_8(owned.regex.ptr, owned.regex.len, 0, &errornumber, &erroroffset, compile_ctx) orelse {
+    // Match whole code points (without changing ASCII shorthand classes).
+    // Disallow \C: it can put a capture boundary inside a UTF-8 character.
+    const options = re.PCRE2_UTF | re.PCRE2_NEVER_BACKSLASH_C;
+    const regex = re.pcre2_compile_8(owned.regex.ptr, owned.regex.len, options, &errornumber, &erroroffset, compile_ctx) orelse {
         // PCRE2 reports a failed allocation as compile error 21, which reads
         // exactly like a malformed pattern. Only the callback knows better.
         if (boxed_context.oom) return error.OutOfMemory;
@@ -403,6 +415,13 @@ pub fn prepare(gpa: std.mem.Allocator, pattern: Pattern, jit: bool) !Prepared {
         capture_values[i] = null;
     }
 
+    const match_data = re.pcre2_match_data_create_from_pattern_8(regex, general_ctx) orelse return error.OutOfMemory;
+    errdefer re.pcre2_match_data_free_8(match_data);
+    const match_context = re.pcre2_match_context_create_8(general_ctx) orelse return error.OutOfMemory;
+    errdefer re.pcre2_match_context_free_8(match_context);
+    const jit_stack = if (jit) jitCompile(regex, general_ctx) else null;
+    if (jit_stack) |stack| re.pcre2_jit_stack_assign_8(match_context, null, stack);
+
     return .{
         .re = regex,
         .properties = owned.properties,
@@ -410,7 +429,9 @@ pub fn prepare(gpa: std.mem.Allocator, pattern: Pattern, jit: bool) !Prepared {
         .allocator = gpa,
         .boxed_context = boxed_context,
         .general_context = general_ctx,
-        .jit_stack = if (jit) jitCompile(regex, general_ctx) else null,
+        .match_context = match_context,
+        .match_data = match_data,
+        .jit_stack = jit_stack,
         .capture_indices = capture_indices,
         .capture_values = capture_values,
     };
@@ -426,6 +447,64 @@ fn jitCompile(regex: *re.pcre2_code_8, general_ctx: *re.pcre2_general_context_8)
         return null;
     }
     return re.pcre2_jit_stack_create_8(JIT_STACK_START_SIZE, JIT_STACK_MAX_SIZE, general_ctx);
+}
+
+fn prepareTestRegex(source: []const u8, jit: bool) !Prepared {
+    const gpa = std.testing.allocator;
+    return prepare(gpa, .{ .regex = try gpa.dupe(u8, source), .properties = .empty }, jit);
+}
+
+test "PCRE2 runtime failures are not non-matches" {
+    var prepared = try prepareTestRegex("(*LIMIT_MATCH=1)^(a|b)+$", false);
+    defer prepared.deinit();
+
+    try std.testing.expect(!(try prepared.match("zzz", false)).matched);
+    try std.testing.expectError(error.RegexMatchFailed, prepared.match("aaa", false));
+}
+
+test "nested macros group alternatives and repetitions without adding captures" {
+    const gpa = std.testing.allocator;
+    front.deinitLib();
+    defer front.deinitLib();
+    var paths = [_][]const u8{"./test_assets/regex.patterns"};
+    try front.compileLib(gpa, std.testing.io, &paths);
+
+    const cases = [_]struct {
+        macro: []const u8,
+        expanded: []const u8,
+        yes: []const u8,
+        no: []const u8,
+        capture: ?[]const u8 = null,
+    }{
+        .{ .macro = "EITHER", .expanded = "cat|dog", .yes = "dog", .no = "fox" },
+        .{ .macro = "UTFALIAS", .expanded = "(*UTF)^.$", .yes = "Я", .no = "ЯЯ" },
+        .{ .macro = "WORDALIAS", .expanded = "(*UCP)^\\w+$", .yes = "Яна", .no = "!" },
+        .{ .macro = "CHAINALIAS", .expanded = "(*UCP)^\\w+$", .yes = "Яна", .no = "!" },
+        .{ .macro = "LIMITALIAS", .expanded = "(*LIMIT_MATCH=100)^a+$", .yes = "aa", .no = "ab" },
+        .{ .macro = "ALIASBRANCH", .expanded = "^(?:(?:cat|dog))!$", .yes = "dog!", .no = "catfood" },
+        .{ .macro = "BRANCH", .expanded = "^(?:cat|dog)!$", .yes = "cat!", .no = "cat" },
+        .{ .macro = "REPEAT", .expanded = "^(?:ab)+!$", .yes = "abab!", .no = "abb!" },
+        .{ .macro = "CAPTURE", .expanded = "^(?<animal>cat|dog)!$", .yes = "dog!", .no = "cat", .capture = "dog" },
+        .{ .macro = "SCOPEDTAIL", .expanded = "^(?:(?i)cat)Z$", .yes = "CATZ", .no = "CATz" },
+        .{ .macro = "BACKREF", .expanded = "^(?:ab)(x)\\1$", .yes = "abxx", .no = "abxy" },
+    };
+    for (cases) |case| {
+        var prepared = try prepare(gpa, try createPattern(gpa, case.macro), false);
+        defer prepared.deinit();
+        try std.testing.expectEqualStrings(case.expanded, prepared.regex);
+        const result = try prepared.match(case.yes, true);
+        try std.testing.expect(result.matched);
+        if (case.capture) |capture| {
+            var iter = result.properties.?.iterator();
+            const entry = iter.next().?;
+            try std.testing.expectEqualStrings("animal", entry.name);
+            try std.testing.expectEqualStrings(capture, entry.value);
+            try std.testing.expectEqual(null, iter.next());
+        } else {
+            try std.testing.expectEqual(null, result.properties);
+        }
+        try std.testing.expect(!(try prepared.match(case.no, true)).matched);
+    }
 }
 
 test "createPattern detects circular macros" {
@@ -479,7 +558,7 @@ fn preparedRoundTrip(gpa: std.mem.Allocator, macro: []const u8) !void {
     var prepared = try prepare(gpa, pattern, false);
     defer prepared.deinit();
 
-    _ = try prepared.match(gpa, "a b c", true);
+    _ = try prepared.match("a b c", true);
 }
 
 test "no allocation failure leaks or panics" {

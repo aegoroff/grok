@@ -25,7 +25,7 @@ pub fn init(gpa: std.mem.Allocator, writer: *std.Io.Writer, macro: []const u8, j
 
 /// Matches single string specified in `str` argument
 pub fn matchString(self: *Matcher, str: []const u8, flags: OutputFlags) !void {
-    const result = try self.prepared.match(self.allocator, str, printer.needsProperties(flags));
+    const result = try self.prepared.match(str, printer.needsProperties(flags));
     _ = try self.print.printResult(1, result, flags);
 }
 
@@ -60,7 +60,7 @@ pub fn matchStrings(
         defer _ = arena.reset(.retain_capacity);
 
         line_no += 1;
-        const result = try self.prepared.match(loop_allocator, line, want_properties);
+        const result = try self.prepared.match(line, want_properties);
         if (try self.print.printResult(line_no, result, flags)) {
             match_counter += 1;
         }
@@ -68,5 +68,38 @@ pub fn matchStrings(
 
     if (flags.count) {
         try self.print.printCount(match_counter);
+    }
+}
+
+test "Unicode captures are JSON strings and invalid UTF-8 produces no record" {
+    const front = @import("frontend.zig");
+    const gpa = std.testing.allocator;
+    front.deinitLib();
+    defer front.deinitLib();
+    var paths = [_][]const u8{"./test_assets/regex.patterns"};
+    try front.compileLib(gpa, std.testing.io, &paths);
+
+    for ([_]bool{ false, true }) |jit| {
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        var matcher = try init(gpa, &writer, "UNICODE", jit);
+        defer matcher.deinit();
+
+        for ([_][]const u8{ "é", "🙂" }) |subject| {
+            writer.end = 0;
+            try matcher.matchString(subject, .{ .json = true });
+            const parsed = try std.json.parseFromSlice(struct {
+                text: []const u8,
+                properties: struct { value: []const u8 },
+            }, gpa, writer.buffered(), .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(subject, parsed.value.text);
+            try std.testing.expectEqualStrings(subject, parsed.value.properties.value);
+        }
+
+        writer.end = 0;
+        try std.testing.expectError(error.InvalidUtf8, matcher.matchString("a\xff", .{ .json = true }));
+        try std.testing.expectError(error.InvalidUtf8, matcher.matchString("\xc3", .{ .invert_match = true }));
+        try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
     }
 }

@@ -69,6 +69,23 @@ pub fn detectBomMemory(buffer: []const u8) DetectResult {
     return .{ .encoding = .unknown, .offset = 0 };
 }
 
+/// Detects a BOM without consuming input or waiting past a mismatched prefix.
+/// Streaming readers need at least four bytes of buffer capacity.
+pub fn detectBomReader(reader: *std.Io.Reader) std.Io.Reader.Error!DetectResult {
+    for (SIGNATURES) |bom| {
+        for (bom.signature, 1..) |byte, len| {
+            const prefix = reader.peek(len) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (prefix[len - 1] != byte) break;
+        } else {
+            return .{ .encoding = bom.encoding, .offset = bom.signature.len };
+        }
+    }
+    return .{ .encoding = .unknown, .offset = 0 };
+}
+
 fn bytesToCodeUnits(
     gpa: std.mem.Allocator,
     buffer: []const u8,
