@@ -161,15 +161,12 @@ fn compileFile(path: []const u8) !void {
         else => return err,
     };
 
-    const source = try allocator.dupe(u8, memory.written());
-    defer allocator.free(source);
+    const source = memory.written();
     current_source = source;
     defer current_source = null;
 
-    const source_z = try allocator.dupeSentinel(u8, source, 0);
-    defer allocator.free(source_z);
-
-    _ = c.yy_scan_string(source_z.ptr);
+    const buffer = try initScanner(allocator, source);
+    defer allocator.free(buffer);
     defer _ = c.yylex_destroy();
     errdefer {
         freeMacroDefinition(&composition);
@@ -192,6 +189,28 @@ fn compileFile(path: []const u8) !void {
         std.log.warn("Failed to parse file: {s} at line {d}", .{ path, c.yylineno });
         return error.InvalidPatternFile;
     }
+}
+
+fn initScanner(gpa: std.mem.Allocator, source: []const u8) ![]u8 {
+    // Preserve yy_scan_string's first-NUL boundary and Flex's signed length limit.
+    const input = std.mem.sliceTo(source, 0);
+    if (input.len > std.math.maxInt(c_int)) return error.InvalidPatternFile;
+
+    // Flex mutates the buffer and requires two trailing NULs. Keep the original
+    // for diagnostics and avoid a libc allocation per file on repeated scans.
+    const buffer = try std.mem.concat(gpa, u8, &.{ input, "\x00\x00" });
+    errdefer gpa.free(buffer);
+    _ = c.yy_scan_buffer(buffer.ptr, buffer.len) orelse return error.InvalidPatternFile;
+    return buffer;
+}
+
+test "Flex scans the caller's buffer without a second copy" {
+    const buffer = try initScanner(std.testing.allocator, "# comment\n");
+    defer std.testing.allocator.free(buffer);
+    defer _ = c.yylex_destroy();
+
+    try std.testing.expectEqual(c.COMMENT, c.yylex());
+    try std.testing.expect(c.yytext == buffer.ptr);
 }
 
 pub export fn fend_on_literal(str: [*c]const u8) void {
