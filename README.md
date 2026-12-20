@@ -378,7 +378,7 @@ grok stdin -m SYSLOGBASE -j < /var/log/system.log | jq .
 
 ### Prerequisites
 
-- [Zig](https://ziglang.org/) compiler (version 0.16.0 or compatible)
+- [Zig](https://ziglang.org/) compiler (minimum version 0.17.0)
 - `flex` (or `win_flex` on Windows)
 - `bison` (or `win_bison` on Windows)
 - PCRE2 library (automatically handled by Zig package manager)
@@ -393,14 +393,14 @@ git clone https://github.com/aegoroff/grok.git
 cd grok
 ```
 
-2. (Optional) Install the correct Zig version using mise:
+2. (Optional) Install the Zig version pinned in `mise.toml`:
 ```bash
 mise install
 ```
 
 3. Build the project:
 ```bash
-mise exec zig@0.16.0 -- zig build
+mise exec -- zig build
 ```
 
 Or using just:
@@ -412,7 +412,7 @@ The executable will be in `zig-out/bin/`.
 
 4. Run tests (unit tests and fuzz tests):
 ```bash
-mise exec zig@0.16.0 -- zig build test
+mise exec -- zig build test
 ```
 
 Or using just:
@@ -422,7 +422,7 @@ just test
 
 5. Run fuzzing (optional, dedicated fuzz run):
 ```bash
-mise exec zig@0.16.0 -- zig build test --fuzz -Doptimize=ReleaseSafe
+mise exec -- zig build test --fuzz -Doptimize=ReleaseSafe
 ```
 
 Or using just:
@@ -432,7 +432,7 @@ just fuzz
 
 6. Create a release archive:
 ```bash
-mise exec zig@0.16.0 -- zig build archive -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dversion=0.6.0-dev
 ```
 
 ### Cross-Platform Building
@@ -445,12 +445,12 @@ just build_all 0.6.0-dev
 
 Or build manually for specific targets:
 ```bash
-mise exec zig@0.16.0 -- zig build archive -Dtarget=x86_64-linux-musl -Dversion=0.6.0-dev
-mise exec zig@0.16.0 -- zig build archive -Dtarget=aarch64-linux-musl -Dversion=0.6.0-dev
-mise exec zig@0.16.0 -- zig build archive -Dtarget=x86_64-macos-none -Dversion=0.6.0-dev
-mise exec zig@0.16.0 -- zig build archive -Dtarget=aarch64-macos-none -Dversion=0.6.0-dev
-mise exec zig@0.16.0 -- zig build archive -Dtarget=x86_64-windows-gnu -Dversion=0.6.0-dev
-mise exec zig@0.16.0 -- zig build archive -Dtarget=aarch64-windows-gnu -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=x86_64-linux-musl -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=aarch64-linux-musl -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=x86_64-macos-none -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=aarch64-macos-none -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=x86_64-windows-gnu -Dversion=0.6.0-dev
+mise exec -- zig build archive -Dtarget=aarch64-windows-gnu -Dversion=0.6.0-dev
 ```
 
 Archives are created in `zig-out/` as `grok-<version>-<arch>-<os>-<abi>.tar.gz` and include the binary, `LICENSE.txt`, and pattern files.
