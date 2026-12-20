@@ -32,7 +32,9 @@ typedef struct macro {
 
 extern void fend_signal_oom(void);
 
-extern void fend_on_definition(void);
+extern void fend_free_string(const char *str);
+
+extern void fend_free_macro(macro_t *macro);
 
 extern void fend_on_definition_end(char *key);
 

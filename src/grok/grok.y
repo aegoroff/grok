@@ -40,12 +40,12 @@
 %token COMMENT
 %token CRLF
 
-%type <str> key
-%type <str> grok
-%type <str> literal
 %type <macro> macro
 %type <str> property
 %type <str> semantic
+
+%destructor { fend_free_string($$); } <str>
+%destructor { fend_free_macro($$); } <macro>
 
 %%
 
@@ -62,12 +62,10 @@ opt_trailing_crlf
     ;
 
 line
-    : key WS groks { fend_on_definition_end($1); }
+    : PATTERN_DEFINITION WS groks { fend_on_definition_end($1); if (fend_oom_flag) YYABORT; }
     | COMMENT
     | CRLF
     ;
-
-key : PATTERN_DEFINITION  { fend_on_definition(); $$ = $1; };
 
 groks 
     : grok
@@ -80,16 +78,17 @@ grok
 	;
 	
 pattern
-	: OPEN macro CLOSE { fend_on_grok($2); }
+	: OPEN macro CLOSE { fend_on_grok($2); if (fend_oom_flag) YYABORT; }
 	;
 
 literal 
-    : LITERAL { fend_on_literal($1); }
+    : LITERAL { fend_on_literal($1); if (fend_oom_flag) YYABORT; }
     ;
 
+/* Actions consume their owned RHS before YYABORT; Bison only destroys the rest of the stack. */
 macro
-	: PATTERN_REF { $$ = fend_on_macro($1, NULL); }
-	| PATTERN_REF semantic { $$ = fend_on_macro($1, $2); }
+	: PATTERN_REF { $$ = fend_on_macro($1, NULL); if (!$$) YYABORT; }
+	| PATTERN_REF semantic { $$ = fend_on_macro($1, $2); if (!$$) YYABORT; }
 	;
 
 semantic

@@ -23,14 +23,6 @@ var current_source: ?[]const u8 = null;
 var definitions: std.StringHashMap(std.ArrayList(Info)) = undefined;
 var lib_initialized: bool = false;
 var lib_mutex: std.Io.Mutex = .init;
-threadlocal var oom_jmp_buf: ?*c.jmp_buf = null;
-
-fn noteOom() void {
-    c.fend_signal_oom();
-    if (oom_jmp_buf) |buf| {
-        c.longjmp(&buf[0], 1);
-    }
-}
 
 fn freeInfo(info: Info) void {
     allocator.free(std.mem.span(info.data));
@@ -54,11 +46,12 @@ fn freeMacroDefinition(list: *std.ArrayList(Info)) void {
     list.deinit(allocator);
 }
 
-fn clearComposition() void {
-    for (composition.items) |info| {
-        freeInfo(info);
-    }
-    composition.clearRetainingCapacity();
+pub export fn fend_free_string(str: [*c]const u8) void {
+    if (str != null) allocator.free(std.mem.span(str));
+}
+
+pub export fn fend_free_macro(macro: ?*c.macro_t) void {
+    if (macro) |m| freeMacro(m);
 }
 
 pub fn getPattern(key: []const u8) error{UnknownMacro}!std.ArrayList(Info) {
@@ -83,11 +76,14 @@ pub fn compileLib(gpa: std.mem.Allocator, stdio: std.Io, paths: ?[][]const u8) !
             try compileDefault();
         } else {
             for (path_arg) |path| {
-                compileDir(path) catch {
-                    const pathz = try allocator.dupeSentinel(u8, path, 0);
-                    defer allocator.free(pathz);
-                    try compileFile(pathz);
+                const dir = openPatternDir(path) catch |err| switch (err) {
+                    error.NotDir => {
+                        try compileFile(path);
+                        continue;
+                    },
+                    else => return err,
                 };
+                try compileDir(dir);
             }
         }
     } else {
@@ -115,52 +111,33 @@ fn deinitLibUnlocked() void {
         allocator.free(key.ptr[0 .. key.len + 1]); // +1: compensate sentinel byte, lost under `slice[0..len]` in fend_on_definition_end
     }
     definitions.deinit();
-    composition = .empty;
-    _ = c.yylex_destroy();
     lib_initialized = false;
 }
 
 fn compileDefault() !void {
     if (builtin.target.os.tag == .linux) {
-        try compileDir("/usr/share/grok/patterns");
+        try compileDir(try openPatternDir("/usr/share/grok/patterns"));
         return;
     }
 
     const lib_path = try std.process.executableDirPathAlloc(io, allocator);
     defer allocator.free(lib_path);
-    try compileDir(lib_path);
+    try compileDir(try openPatternDir(lib_path));
 }
 
-fn compileDir(lib_path: []const u8) !void {
-    var dir: std.Io.Dir = undefined;
-    const options: std.Io.Dir.OpenOptions = .{ .iterate = true };
-    if (std.Io.Dir.path.isAbsolute(lib_path)) {
-        dir = try std.Io.Dir.openDirAbsolute(io, lib_path, options);
-    } else {
-        dir = try std.Io.Dir.cwd().openDir(io, lib_path, options);
-    }
+fn openPatternDir(path: []const u8) std.Io.Dir.OpenError!std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+}
+
+fn compileDir(dir: std.Io.Dir) !void {
     defer dir.close(io);
     var walker = try dir.walk(allocator);
     defer walker.deinit();
-    while (true) {
-        const entry_or_null = walker.next(io) catch |walk_err| {
-            std.log.warn("{}", .{walk_err});
-            continue;
-        };
-        const entry = entry_or_null orelse {
-            break;
-        };
-        switch (entry.kind) {
-            std.Io.File.Kind.file => {
-                if (std.mem.endsWith(u8, entry.basename, ".patterns")) {
-                    const p = try entry.dir.realPathFileAlloc(io, entry.basename, allocator);
-                    defer allocator.free(p);
-                    const pz = try allocator.dupeSentinel(u8, p, 0);
-                    defer allocator.free(pz);
-                    try compileFile(pz);
-                }
-            },
-            else => {},
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".patterns")) {
+            const path = try entry.dir.realPathFileAlloc(io, entry.basename, allocator);
+            defer allocator.free(path);
+            try compileFile(path);
         }
     }
 }
@@ -179,7 +156,10 @@ fn compileFile(path: []const u8) !void {
     var memory = std.Io.Writer.Allocating.init(allocator);
     defer memory.deinit();
     var file_reader = file.reader(io, &file_buffer);
-    _ = try file_reader.interface.streamRemaining(&memory.writer);
+    _ = file_reader.interface.streamRemaining(&memory.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
 
     const source = try allocator.dupe(u8, memory.written());
     defer allocator.free(source);
@@ -190,7 +170,11 @@ fn compileFile(path: []const u8) !void {
     defer allocator.free(source_z);
 
     _ = c.yy_scan_string(source_z.ptr);
-    defer _ = c.yypop_buffer_state();
+    defer _ = c.yylex_destroy();
+    errdefer {
+        freeMacroDefinition(&composition);
+        composition = .empty;
+    }
 
     // Initialize location tracking BEFORE scanning
     c.yyset_lineno(1);
@@ -202,22 +186,9 @@ fn compileFile(path: []const u8) !void {
     c.yyerror_flag = 0; // Reset error flag
     c.fend_oom_flag = 0;
 
-    var oom_jmp: c.jmp_buf = undefined;
-    oom_jmp_buf = &oom_jmp;
-    defer oom_jmp_buf = null;
-
-    if (c.setjmp(&oom_jmp[0]) != 0) {
-        clearComposition();
-        return error.OutOfMemory;
-    }
-
     const result = c.yyparse();
-    if (c.fend_oom_flag != 0) {
-        clearComposition();
-        return error.OutOfMemory;
-    }
+    if (c.fend_oom_flag != 0 or result == 2) return error.OutOfMemory;
     if (result != 0) {
-        clearComposition();
         std.log.warn("Failed to parse file: {s} at line {d}", .{ path, c.yylineno });
         return error.InvalidPatternFile;
     }
@@ -229,16 +200,17 @@ pub export fn fend_on_literal(str: [*c]const u8) void {
         .reference = null,
         .part = .literal,
     }) catch {
-        allocator.free(std.mem.span(str)); // ownership never reached composition
-        noteOom();
+        fend_free_string(str);
+        c.fend_signal_oom();
     };
 }
 
-pub export fn fend_on_definition() void {
-    composition = .empty;
-}
-
 pub export fn fend_on_definition_end(str: [*c]const u8) void {
+    if (c.fend_oom_flag != 0) {
+        fend_free_string(str);
+        return;
+    }
+
     const slice = std.mem.span(str);
     const len = slice.len;
     const key = slice[0..len];
@@ -253,18 +225,19 @@ pub export fn fend_on_definition_end(str: [*c]const u8) void {
 
     definitions.put(key, composition) catch {
         // Neither the key nor the composition reached the table.
-        clearComposition();
-        composition.deinit(allocator);
+        freeMacroDefinition(&composition);
         composition = .empty;
-        allocator.free(slice.ptr[0 .. len + 1]); // +1: sentinel, as on the replace path above
-        noteOom();
+        fend_free_string(str);
+        c.fend_signal_oom();
+        return;
     };
+    composition = .empty; // Ownership moved to definitions.
 }
 
 pub export fn fend_strdup(str: [*c]const u8) [*c]const u8 {
     const slice = std.mem.span(str);
     const mem = allocator.allocSentinel(u8, slice.len, 0) catch {
-        noteOom();
+        c.fend_signal_oom();
         return null;
     };
     @memcpy(mem[0..slice.len], slice);
@@ -272,12 +245,10 @@ pub export fn fend_strdup(str: [*c]const u8) [*c]const u8 {
 }
 
 pub export fn fend_on_macro(name: [*c]u8, property: [*c]u8) ?*c.macro_t {
-    if (name == null) {
-        noteOom();
-        return null;
-    }
     const ptr = allocator.create(c.macro_t) catch {
-        noteOom();
+        fend_free_string(name);
+        fend_free_string(property);
+        c.fend_signal_oom();
         return null;
     };
     ptr.* = c.macro_t{
@@ -288,17 +259,14 @@ pub export fn fend_on_macro(name: [*c]u8, property: [*c]u8) ?*c.macro_t {
 }
 
 pub export fn fend_on_grok(m: ?*c.macro_t) void {
-    const macro = m orelse {
-        noteOom();
-        return;
-    };
+    const macro = m.?;
     composition.append(allocator, Info{
         .data = macro.name,
         .reference = macro.property,
         .part = .reference,
     }) catch {
         freeMacro(macro); // frees name, property and the macro itself
-        noteOom(); // returns here when no OOM jump buffer is armed
+        c.fend_signal_oom();
         return;
     };
     allocator.destroy(macro);
@@ -346,6 +314,87 @@ test "fend_signal_oom sets parser flag" {
     try std.testing.expect(c.fend_oom_flag != 0);
 }
 
+test "trailing percent is a literal before LF, CRLF, and EOF" {
+    const gpa = std.testing.allocator;
+    const regex = @import("regex.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "percent.patterns",
+        .data = "LF rate%\nCRLF ratio%\r\nEOF %",
+    });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/percent.patterns", .{tmp.sub_path});
+    defer gpa.free(path);
+    var paths = [_][]const u8{path};
+    defer deinitLib();
+    try compileLib(gpa, std.testing.io, &paths);
+
+    const cases = .{ .{ "LF", "rate%" }, .{ "CRLF", "ratio%" }, .{ "EOF", "%" } };
+    inline for (cases) |case| {
+        var pattern = try regex.createPattern(gpa, case[0]);
+        defer pattern.deinit(gpa);
+        try std.testing.expectEqualStrings(case[1], pattern.regex);
+    }
+}
+
+test "compileLib preserves a pattern parse error from a directory" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "valid.patterns", .data = "VALID literal\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.patterns", .data = "" });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(path);
+    const valid_path = try std.fmt.allocPrint(gpa, "{s}/valid.patterns", .{path});
+    defer gpa.free(valid_path);
+    var paths = [_][]const u8{ valid_path, path };
+    defer deinitLib();
+    try std.testing.expectError(error.InvalidPatternFile, compileLib(gpa, std.testing.io, &paths));
+    const valid = try getPattern("VALID");
+    try std.testing.expectEqualStrings("literal", std.mem.span(valid.items[0].data));
+}
+
+test "compileLib releases unfinished definitions after a syntax error" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/invalid.patterns", .{tmp.sub_path});
+    defer gpa.free(path);
+    var paths = [_][]const u8{path};
+
+    for ([_][]const u8{ "BAD prefix%{MONTH:1name}\n", "BAD prefix%{MONTH:field", "BAD prefix%{MONTH" }) |invalid| {
+        const source = try std.mem.concat(gpa, u8, &.{ "MONTH a\n", invalid });
+        defer gpa.free(source);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "invalid.patterns", .data = source });
+        defer deinitLib();
+        try std.testing.expectError(error.InvalidPatternFile, compileLib(gpa, std.testing.io, &paths));
+        try std.testing.expectError(error.UnknownMacro, getPattern("BAD"));
+        const month = try getPattern("MONTH");
+        try std.testing.expectEqualStrings("a", std.mem.span(month.items[0].data));
+    }
+}
+
+test "built-in TIME and EMAILADDRESS match boundary cases" {
+    const gpa = std.testing.allocator;
+    const regex = @import("regex.zig");
+    var paths = [_][]const u8{"./patterns/"};
+    defer deinitLib();
+    try compileLib(gpa, std.testing.io, &paths);
+
+    var time = try regex.prepare(gpa, try regex.createPattern(gpa, "TIME"), false);
+    defer time.deinit();
+    try std.testing.expect((try time.match("at 23:59:60", false)).matched);
+    try std.testing.expect(!(try time.match("123:59:60", false)).matched);
+    try std.testing.expect(!(try time.match("23:59:609", false)).matched);
+    try std.testing.expect(!(try time.match("23:59", false)).matched);
+
+    var email = try regex.prepare(gpa, try regex.createPattern(gpa, "EMAILADDRESS"), false);
+    defer email.deinit();
+    try std.testing.expect((try email.match("a@example.com", false)).matched);
+    try std.testing.expect((try email.match("user+tag@example.com", false)).matched);
+    try std.testing.expect(!(try email.match("@example.com", false)).matched);
+}
+
 test "compileLib/deinitLib loop has no GPA leak" {
     var gpa_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const gpa = gpa_state.allocator();
@@ -383,7 +432,6 @@ test "fend_on_grok frees the macro once when composition append fails" {
     allocator = gpa;
     composition = .empty;
     c.fend_oom_flag = 0;
-    oom_jmp_buf = null; // force noteOom to return instead of longjmp
 
     const name = fend_strdup("NAME");
     const macro = fend_on_macro(@constCast(name), null).?;
@@ -404,7 +452,6 @@ test "fend_on_literal frees the literal when composition append fails" {
     allocator = gpa;
     composition = .empty;
     c.fend_oom_flag = 0;
-    oom_jmp_buf = null; // force noteOom to return instead of longjmp
 
     const str = fend_strdup("LITERAL");
 
@@ -424,7 +471,6 @@ test "fend_on_definition_end frees key and composition when put fails" {
     allocator = gpa;
     composition = .empty;
     c.fend_oom_flag = 0;
-    oom_jmp_buf = null;
 
     // A definition that carries one literal, so the list buffer is in play too.
     fend_on_literal(fend_strdup("BODY"));
@@ -442,4 +488,39 @@ test "fend_on_definition_end frees key and composition when put fails" {
     try std.testing.expect(c.fend_oom_flag != 0);
     try std.testing.expectEqual(@as(usize, 0), composition.items.len);
     try std.testing.expectEqual(@as(usize, 0), gpa_state.deinit());
+}
+
+test "compileLib reports OutOfMemory when the file buffer cannot grow" {
+    var paths = [_][]const u8{"./test_assets/duplicate_macro.patterns"};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    defer deinitLib();
+    try std.testing.expectError(error.OutOfMemory, compileLib(failing.allocator(), std.testing.io, &paths));
+}
+
+test "compileLib does not replace a macro with an incomplete definition on OutOfMemory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "oom.patterns",
+        .data = "BASE a\nMIX original\nMIX x%{BASE}x%{BASE}x%{BASE}x%{BASE}x%{BASE}x%{BASE}\n",
+    });
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/oom.patterns", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var paths = [_][]const u8{path};
+
+    var fail_index: usize = 1;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        defer deinitLib();
+        compileLib(failing.allocator(), std.testing.io, &paths) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const previous = getPattern("MIX") catch continue;
+            try std.testing.expectEqual(@as(usize, 1), previous.items.len);
+            try std.testing.expectEqualStrings("original", std.mem.span(previous.items[0].data));
+            continue;
+        };
+        const replacement = try getPattern("MIX");
+        try std.testing.expectEqual(@as(usize, 12), replacement.items.len);
+        break;
+    }
 }

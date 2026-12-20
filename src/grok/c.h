@@ -1,4 +1,3 @@
-#include <setjmp.h>
 #include "grok.tab.h"
 #include "grok.flex.h"
 

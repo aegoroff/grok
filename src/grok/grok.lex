@@ -35,6 +35,7 @@
 %option yylineno
 %option noyywrap 
 %option never-interactive
+%option nodefault
 
 COMMA   ","
 DOT     "."
@@ -79,7 +80,7 @@ TYPE_NAME ({INT}|{INT32}|{INT64}|{LONG}|{LOG_LEVEL}|{DATE_TIME}|{STRING_TYPE})
 LEVEL ({LEVEL_TRACE}|{LEVEL_DEBUG}|{LEVEL_INFO}|{LEVEL_WARN}|{LEVEL_ERROR}|{LEVEL_FATAL})
 CASTING_PATTERN ({QUOTED_STR})
 
-LITERAL ([^%\r\n]|%[^\{]|%\{\})
+LITERAL ([^%\r\n]|%[^\{\r\n]|%\{\})
 
 %x INPATTERN
 %x INDEFINITION
@@ -93,7 +94,7 @@ LITERAL ([^%\r\n]|%[^\{]|%\{\})
 {PATTERN_DEFINITION} {
 	BEGIN(INDEFINITION);
 	yylval.str = fend_strdup(yytext);
-	return PATTERN_DEFINITION;
+	return yylval.str ? PATTERN_DEFINITION : YYUNDEF;
 }
 
 ^#[^\r\n]* { BEGIN(INCOMMENT); return COMMENT; }
@@ -111,9 +112,9 @@ LITERAL ([^%\r\n]|%[^\{]|%\{\})
 
 <INGROK>{OPEN} {  BEGIN(INPATTERN); return OPEN; }
 
-<INGROK>{LITERAL}+ { 
+<INGROK>({LITERAL}+|"%") {
 	yylval.str = fend_strdup(yytext);
-	return LITERAL; 
+	return yylval.str ? LITERAL : YYUNDEF;
 }
 
 <INPATTERN>{COMMA} { return COMMA; }
@@ -121,9 +122,6 @@ LITERAL ([^%\r\n]|%[^\{]|%\{\})
 <INPATTERN>{DOT} { return DOT; }
 <INPATTERN>{ARROW} { return ARROW; }
 <INPATTERN>{COLON} { return COLON; }
-    
-<INPATTERN>{UNDERSCORE} { /* err */ }
-<INPATTERN>{DIGIT} { /* err */ }
     
 <INPATTERN>{INT} { return TYPE_NAME; }
 <INPATTERN>{INT32} { return TYPE_NAME; }
@@ -142,15 +140,17 @@ LITERAL ([^%\r\n]|%[^\{]|%\{\})
 
 <INPATTERN>{PATTERN_REF} { 
 	yylval.str = fend_strdup(yytext);
-	return PATTERN_REF; 
+	return yylval.str ? PATTERN_REF : YYUNDEF;
 }
 <INPATTERN>{PROPERTY} { 
 	yylval.str = fend_strdup(yytext);
-	return PROPERTY; 
+	return yylval.str ? PROPERTY : YYUNDEF;
 }
 
 <INPATTERN>{CASTING_PATTERN} { return CASTING_PATTERN; }
 
 <INPATTERN>{CLOSE} { BEGIN INGROK; return CLOSE; }
+
+<*>(.|\n) { return YYUNDEF; }
 
 %%
